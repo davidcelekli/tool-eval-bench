@@ -1,0 +1,67 @@
+name: tmp-check
+on: {push: {branches: ['tmp/**']}}
+permissions: {contents: read}
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with: {fetch-depth: 0}
+      - uses: actions/setup-python@v7
+        with: {python-version: '3.13'}
+      - uses: astral-sh/setup-uv@v7
+        with: {version: '0.10.8'}
+      - run: git fetch https://github.com/SeraphimSerapis/tool-eval-bench main:refs/remotes/origin/main --force && uv sync --locked --extra dev --extra perf --extra card --python 3.13
+      - run: uv run ruff check src tests scripts && uv run ruff format --check src tests scripts && uv run mypy && for f in src/tool_eval_bench/web/static/*.js; do node --check "$f" || exit 1; done
+      - run: uvx towncrier build --draft --version 0.0.0 | grep -A8 "Intervals across"
+  suite:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with: {fetch-depth: 0}
+      - uses: actions/setup-python@v7
+        with: {python-version: '3.13'}
+      - uses: astral-sh/setup-uv@v7
+        with: {version: '0.10.8'}
+      - run: uv sync --locked --extra dev --extra perf --extra card --python 3.13
+      - run: uv run pytest --tb=short -q -n auto --maxprocesses=4 --ignore=tests/test_llama_benchy.py -m "not live" --randomly-seed=104729 --cov=tool_eval_bench --cov-report=term-missing --cov-report=json --cov-fail-under=80
+      - run: uv run python scripts/check_module_coverage.py coverage.json
+      - run: uv run python scripts/check_scenario_mutations.py
+  touched:
+    strategy: {fail-fast: false, matrix: {os: [ubuntu-latest, windows-latest], py: ['3.11']}}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with: {fetch-depth: 0}
+      - uses: astral-sh/setup-uv@v7
+        with: {version: '0.10.8'}
+      - run: uv sync --locked --extra dev --python ${{ matrix.py }}
+      - run: uv run pytest -q --tb=short -m "not live" tests/test_scored_run_integrity.py tests/test_matrix_sweep.py tests/test_orchestrator.py tests/test_cli_bench.py tests/test_scenarios.py tests/test_reporter.py tests/test_compare_reports.py tests/test_cli_contract.py tests/test_documented_counts.py
+  evidence:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with: {fetch-depth: 0}
+      - uses: actions/setup-python@v7
+        with: {python-version: '3.13'}
+      - uses: astral-sh/setup-uv@v7
+        with: {version: '0.10.8'}
+      - run: git fetch https://github.com/SeraphimSerapis/tool-eval-bench main:refs/remotes/origin/main --force && uv sync --locked --extra dev --python 3.13
+      - name: faults
+        run: uv run python tmpci/faults.py
+      - name: red on main source
+        if: always()
+        run: |
+          git checkout origin/main -- src
+          sed -i 's/^def median(/_T_975 = (1.96,)\n\n\ndef median(/' src/tool_eval_bench/cli/run_io.py
+          uv run pytest -q --tb=line -p no:randomly tests/test_scored_run_integrity.py tests/test_matrix_sweep.py tests/test_orchestrator.py tests/test_cli_bench.py | tail -30 || true
+          git checkout HEAD -- src; git status --short
+      - name: end to end
+        if: always()
+        run: |
+          git worktree add -q /tmp/base origin/main
+          (cd /tmp/base && uv sync -q --locked --python 3.13)
+          bash tmpci/e2e.sh main /tmp/base; bash tmpci/e2e.sh branch "$PWD"
+      - name: coverage simulation
+        if: always()
+        run: uv run --with scipy python tmpci/coverage_sim.py
